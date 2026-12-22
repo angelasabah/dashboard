@@ -14,11 +14,11 @@ const MAX = 500;
 const SLOTS = ["06:30", "08:30", "12:30"];
 const DAY = 864e5;
 const LS = { token: "dash.token", repo: "dash.repo" };
-const TABS = [["lulus", "Semak"], ["thread", "Thread"], ["jadual", "Berjadual"], ["social", "FB & IG"], ["posted", "Dah post"]];
+const TABS = [["ringkas", "Ringkasan"], ["lulus", "Semak"], ["thread", "Thread"], ["jadual", "Berjadual"], ["social", "FB & IG"], ["posted", "Dah post"]];
 
 let token = localStorage.getItem(LS.token) || "";
 let repo = localStorage.getItem(LS.repo) || "";
-let DATA = null, tab = "lulus", busy = false;
+let DATA = null, tab = "ringkas", busy = false, day = null;
 const edits = new Map();   // edit yang belum disimpan: kekal bila tukar tab atau refresh
 const blobs = new Map();   // cache ikut sha
 
@@ -127,12 +127,13 @@ function build(snap) {
     try { d = JSON.parse(raw); } catch { threads.push({ path, name, state: "broken" }); continue; }
     const state = wasPosted(d, snap.queue) ? "posted" : d.progress ? "in_progress" : name.startsWith("draf/") ? "draf" : d.schedule != null ? "scheduled" : "draf";
     const at = parseSchedule(d.schedule);
-    threads.push({ path, name, raw, state, schedule: d.schedule ?? null, error: d.error, missed: state === "scheduled" && at != null && Date.now() - at > DAY, base: threadFields(d) });
+    threads.push({ path, name, raw, state, schedule: d.schedule ?? null, plan: d.plan || "", error: d.error, missed: state === "scheduled" && at != null && Date.now() - at > DAY, base: threadFields(d) });
   }
   threads.sort((a, b) => a.name.localeCompare(b.name));
   const rank = { broken: 0, problem: 0, draft: 1, approved: 2, done: 3 };
   social.sort((a, b) => rank[a.state] - rank[b.state] || (a.state === "done" ? String(b.schedule).localeCompare(String(a.schedule)) : String(a.schedule).localeCompare(String(b.schedule))));
   return {
+    ringkas: summary(snap.queue, threads, social),
     social: social.filter((p) => p.state !== "done").concat(social.filter((p) => p.state === "done").slice(0, 10)),
     lulus: snap.queue.filter((q) => ["draft", "approved", "failed"].includes(q.status)),
     thread: threads.filter((t) => t.state === "draf" || t.state === "broken"),
@@ -150,7 +151,105 @@ function buildSocial(path, raw) {
   const at = parseSchedule(d.schedule);
   const missed = !!d.approved_at && left.length > 0 && at != null && Date.now() - at > DAY;
   const state = list.length && !left.length ? "done" : missed || left.some((t) => t.status) ? "problem" : d.approved_at ? "approved" : "draft";
-  return { path, name, raw, state, missed, schedule: d.schedule || "", targets: d.targets || {}, image: d.image || "" };
+  return { path, name, raw, state, missed, schedule: d.schedule || "", plan: d.plan || "", targets: d.targets || {}, image: d.image || "" };
+}
+
+// ---------- ringkasan ----------
+// Satu item = satu post (thread berantai kira satu). state: draft | ready | posted | bad
+const hasGap = (texts) => texts.some((x) => /\[ISI/i.test(x || ""));
+const firstLine = (s) => String(s || "").trim().split("\n")[0] || "(tiada teks)";
+
+function summary(queue, threads, social) {
+  const items = [];
+  const add = (ch, state, when, title, go, key, gap = false) => items.push({ ch, state, when: when ?? null, title: firstLine(title), go, key, gap });
+  for (const q of queue) {
+    if (q.status === "posted") { if (!q.thread_part || String(q.thread_part).startsWith("1/")) add("threads", "posted", Date.parse(q.posted_at) || null, q.text, "posted"); }
+    else if (q.status === "draft" || q.status === "approved" || q.status === "failed") add("threads", { draft: "draft", approved: "ready", failed: "bad" }[q.status], null, q.text, "lulus", q.id, hasGap([q.text]));
+  }
+  for (const t of threads) {
+    if (t.state === "broken") add("threads", "bad", null, t.name, "thread");
+    else if (t.state === "draf") add("threads", "draft", parseSchedule(t.plan), t.base.parts[0], "thread", t.path, hasGap(t.base.parts));
+    else if (t.state !== "posted") add("threads", t.missed || t.error ? "bad" : "ready", parseSchedule(t.schedule), t.base.parts[0], "jadual", t.path);
+  }
+  for (const p of social) {
+    if (p.state === "broken") { add("social", "bad", null, p.name, "social"); continue; }
+    const list = Object.values(p.targets), texts = list.map((t) => t.text);
+    const at = p.state === "done" ? Math.max(...list.map((t) => Date.parse(t.posted_at) || 0)) || parseSchedule(p.schedule) : parseSchedule(p.schedule || p.plan);
+    add("social", { done: "posted", problem: "bad", approved: "ready", draft: "draft" }[p.state], at, texts.find((x) => x?.trim()) || p.name, "social", p.path, p.state === "draft" && hasGap(texts));
+  }
+  return items;
+}
+
+const CH = { threads: "Threads", social: "FB & IG" };
+const ST = { draft: "Perlu approve", ready: "Dijadualkan", posted: "Dah naik", bad: "Bermasalah" };
+const MY = 8 * 36e5;
+const dayOf = (ms) => new Date(ms + MY).toISOString().slice(0, 10);              // tarikh waktu Malaysia
+const addDays = (d, n) => new Date(Date.parse(d) + n * DAY).toISOString().slice(0, 10);
+const monday = (d) => addDays(d, -((new Date(d).getUTCDay() + 6) % 7));
+const dateText = (d, o = { weekday: "short", day: "numeric", month: "short" }) => new Date(d).toLocaleDateString("ms-MY", { ...o, timeZone: "UTC" });
+
+function itemRow(x) {
+  const late = x.state === "draft" && x.when != null && x.when < Date.now();
+  const pill = x.gap ? ["missed", "Perlu diisi"] : late ? ["missed", "Tarikh dah lepas"] : [{ draft: "draft", ready: "scheduled", posted: "approved", bad: "failed" }[x.state], ST[x.state]];
+  return `<button class="item" data-go="${x.go}" data-k="${esc(x.key || "")}"><span class="item-t">${esc(x.title)}</span><span class="item-m"><span class="pill p-${pill[0]}">${pill[1]}</span>${CH[x.ch]}${x.when != null ? " · " + dateText(dayOf(x.when)) : ""}</span></button>`;
+}
+
+function summaryView() {
+  const all = DATA.ringkas, today = dayOf(Date.now()), n = (f) => all.filter(f).length;
+  const byWhen = (a, b) => (a.when ?? Infinity) - (b.when ?? Infinity);
+  const bad = all.filter((x) => x.state === "bad");
+  const soon = all.filter((x) => x.state === "draft" && x.when != null && dayOf(x.when) <= addDays(today, 7)).sort(byWhen);
+  const next = all.filter((x) => x.state === "ready" && x.when != null).sort(byWhen)[0];
+
+  const hero = `<section class="card"><h2>Perlu approve dalam 7 hari</h2><div class="hero">${soon.length}</div>
+    <p class="sub">${next ? `Post seterusnya: ${CH[next.ch]}, ${dateText(dayOf(next.when))}.` : "Belum ada post yang dijadualkan."}</p>
+    ${soon.slice(0, 3).map(itemRow).join("")}</section>`;
+
+  const warn = bad.length ? `<section class="card alert"><h2>⚠ ${bad.length} post bermasalah</h2>${bad.map(itemRow).join("")}</section>` : "";
+
+  const states = ["draft", "ready", "posted", "bad"].filter((s) => s !== "bad" || bad.length);
+  const bars = Object.keys(CH).map((ch) => {
+    const c = states.map((s) => [s, n((x) => x.ch === ch && x.state === s)]), total = c.reduce((a, [, v]) => a + v, 0);
+    return `<div class="bar-h"><b>${CH[ch]}</b><span>${total} post</span></div><div class="seg" role="img" aria-label="${CH[ch]}: ${c.map(([s, v]) => `${ST[s]} ${v}`).join(", ")}">${c.filter(([, v]) => v).map(([s, v]) => `<i class="s-${s}" data-grow="${v}" title="${ST[s]}: ${v}"><span>${v}</span></i>`).join("") || '<i class="s-none" data-grow="1"></i>'}</div>`;
+  }).join("");
+  const status = `<section class="card"><h2>Status semua post</h2>${bars}
+    <div class="legend">${states.map((s) => `<span><i class="s-${s}"></i>${ST[s]} <b>${n((x) => x.state === s)}</b></span>`).join("")}</div></section>`;
+
+  // Kalendar 5 minggu, mula Isnin minggu ni
+  const start = monday(today), map = new Map();
+  for (const x of all) if (x.when != null) { const d = dayOf(x.when); map.set(d, [...(map.get(d) || []), x]); }
+  const cells = Array.from({ length: 35 }, (_, i) => {
+    const d = addDays(start, i), list = (map.get(d) || []).sort(byWhen), num = +d.slice(8);
+    const label = `${dateText(d, { day: "numeric", month: "long" })}: ${list.map((x) => `${CH[x.ch]} ${ST[x.state].toLowerCase()}`).join(", ") || "tiada post"}`;
+    return `<button class="day${d === today ? " today" : ""}${d === day ? " on" : ""}" data-day="${d}" aria-label="${label}" title="${label}"><span>${num === 1 || !i ? dateText(d, { day: "numeric", month: "short" }) : num}</span><span class="dots">${list.slice(0, 3).map((x) => `<i class="dot s-${x.state}">${x.ch === "threads" ? "T" : "F"}</i>`).join("")}</span></button>`;
+  }).join("");
+  const picked = day && (map.get(day) || []);
+  const cal = `<section class="card"><h2>Kalendar 5 minggu</h2><div class="cal">${["Isn", "Sel", "Rab", "Kha", "Jum", "Sab", "Ahd"].map((h) => `<span class="dow">${h}</span>`).join("")}${cells}</div>
+    <div class="legend"><span><b>T</b> Threads</span><span><b>F</b> FB & IG</span>${states.map((s) => `<span><i class="s-${s}"></i>${ST[s]}</span>`).join("")}</div>
+    <div id="picked">${picked ? `<h3>${dateText(day, { weekday: "long", day: "numeric", month: "long" })}</h3>${picked.map(itemRow).join("") || '<p class="sub">Tiada post pada hari ni.</p>'}` : '<p class="sub">Tekan satu hari untuk tengok post dia.</p>'}</div></section>`;
+
+  // Post naik setiap minggu, 8 minggu terakhir
+  const weeks = Array.from({ length: 8 }, (_, i) => {
+    const w = addDays(start, (i - 7) * 7), end = addDays(w, 7);
+    const hit = all.filter((x) => x.state === "posted" && x.when != null && dayOf(x.when) >= w && dayOf(x.when) < end);
+    return { w, v: hit.length, t: hit.filter((x) => x.ch === "threads").length };
+  });
+  const top = Math.max(1, ...weeks.map((x) => x.v)), H = 110, W = 320, step = W / 8;
+  const cols = weeks.map((x, i) => {
+    const h = x.v / top * H, cx = i * step + step / 2, y = 130 - h, r = Math.min(4, h), tip = `Minggu ${dateText(x.w, { day: "numeric", month: "short" })}: ${x.v} post (Threads ${x.t}, FB & IG ${x.v - x.t})`;
+    return `<g><title>${tip}</title><rect x="${i * step}" y="0" width="${step}" height="150" fill="transparent"/>${h ? `<path class="col" d="M${cx - 11} 130V${y + r}q0-${r} ${r}-${r}h${22 - 2 * r}q${r} 0 ${r} ${r}V130z"/>` : ""}<text class="val" x="${cx}" y="${y - 6}">${x.v}</text><text x="${cx}" y="146">${dateText(x.w, { day: "numeric", month: "short" })}</text></g>`;
+  }).join("");
+  const weekly = `<section class="card"><h2>Post yang naik setiap minggu</h2><p class="sub">Melalui sistem ni sahaja. Tarikh ialah hari Isnin minggu tu.</p>
+    <svg viewBox="0 0 320 150" role="img" aria-label="Post naik setiap minggu: ${weeks.map((x) => `${dateText(x.w, { day: "numeric", month: "short" })} ${x.v}`).join(", ")}"><line x1="0" x2="320" y1="130.5" y2="130.5"/>${cols}</svg>
+    <details><summary>Lihat sebagai jadual</summary><table><tr><th>Minggu</th><th>Threads</th><th>FB & IG</th></tr>${weeks.map((x) => `<tr><td>${dateText(x.w, { day: "numeric", month: "short" })}</td><td>${x.t}</td><td>${x.v - x.t}</td></tr>`).join("")}</table></details></section>`;
+
+  return warn + hero + status + cal + weekly;
+}
+
+function goTo(where, key) {
+  tab = where; render(); scrollTo(0, 0);
+  const card = key && [...document.querySelectorAll("[data-key]")].find((c) => c.dataset.key === key);
+  if (card) card.scrollIntoView({ block: "start" });
 }
 
 async function load() { DATA = build(await snapshot()); render(); }
@@ -158,7 +257,7 @@ async function load() { DATA = build(await snapshot()); render(); }
 // ---------- paparan ----------
 const queueEdit = (q) => edits.get(q.id) ?? { text: q.text };
 function threadEdit(t) {
-  const [date = "", time = "08:30"] = (t.schedule || "").split(" ");
+  const [date = "", time = "08:30"] = (t.schedule || t.plan).split(" ").filter(Boolean);
   return edits.get(t.path) ?? { ...structuredClone(t.base), date, time };
 }
 const area = (text, i, label, max = MAX) => `<textarea data-max="${max}" data-i="${i}" aria-label="${label}">${esc(text)}</textarea><div class="count"></div>`;
@@ -190,7 +289,7 @@ function threadCard(t) {
 
 function socialEdit(p) {
   if (edits.has(p.path)) return edits.get(p.path);
-  const [date = "", time = "08:30"] = p.schedule ? p.schedule.split(" ") : [];
+  const [date = "", time = "08:30"] = (p.schedule || p.plan).split(" ").filter(Boolean);
   const targets = {};
   for (const k in TARGETS) targets[k] = { on: !!p.targets[k], text: p.targets[k]?.text || "" };
   return { image: p.image, date, time, targets };
@@ -229,7 +328,12 @@ function render() {
   const on = !!DATA;
   for (const id of ["refresh", "logout", "tabs"]) $("#" + id).hidden = !on;
   if (!on) return renderLogin();
-  $("#tabs").innerHTML = TABS.map(([id, label]) => `<button data-tab="${id}" class="${id === tab ? "on" : ""}"><b>${DATA[id].length}</b>${label}</button>`).join("");
+  $("#tabs").innerHTML = TABS.map(([id, label]) => `<button data-tab="${id}" class="${id === tab ? "on" : ""}">${id === "ringkas" ? `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20v-7M12 20V4M19 20v-11"/></svg>` : `<b>${DATA[id].length}</b>`}${label}</button>`).join("");
+  if (tab === "ringkas") {
+    $("#main").innerHTML = summaryView();
+    document.querySelectorAll("[data-grow]").forEach((el) => (el.style.flexGrow = el.dataset.grow)); // CSP tak benarkan style dalam HTML
+    return;
+  }
   const hint = {
     lulus: "Bila Approve, post akan dipost pada run seterusnya (08:30 atau 12:30), satu setiap run.",
     thread: "Draf tak akan dipost sampai kau jadualkan.",
@@ -501,6 +605,8 @@ document.addEventListener("click", (e) => {
   if (b.id === "logout") { if (confirm("Keluar? Token dipadam dari peranti ni.")) logout(); return; }
   if (b.id === "refresh") return run(load, "Data terkini.");
   if (b.id === "new") return run(async () => (await newThread()) === false ? false : load(), "Draf baru dibuat.");
+  if (b.dataset.go) return goTo(b.dataset.go, b.dataset.k);
+  if (b.dataset.day) { day = day === b.dataset.day ? null : b.dataset.day; const y = scrollY; render(); scrollTo(0, y); return; }
   if (b.dataset.tab) { tab = b.dataset.tab; render(); return scrollTo(0, 0); }
   const card = b.closest("[data-key]");
   if (!card) return;

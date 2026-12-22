@@ -1,1 +1,1 @@
-{ "name": "Dashboard Threads", "short_name": "Dashboard", "start_url": "./", "scope": "./", "display": "standalone", "background_color": "#f6f5f2", "theme_color": "#f6f5f2", "icons": [{ "src": "icon.png", "sizes": "512x512", "type": "image/png" }] }
+{ "name": "Content Pro Dashboard", "short_name": "Content Pro", "start_url": "./", "scope": "./", "display": "standalone", "background_color": "#f6f5f2", "theme_color": "#f6f5f2", "icons": [{ "src": "icon.png", "sizes": "512x512", "type": "image/png" }] }
