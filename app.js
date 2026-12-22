@@ -7,11 +7,14 @@ const API = "https://api.github.com";
 const BRANCH = "main";
 const QUEUE = "data/queue.json";
 const TDIR = "data/threads/";
+const SDIR = "data/social/";
+const MEDIA = "threads-media"; // repo PUBLIC untuk gambar, sebab Meta perlukan link awam
+const TARGETS = { fb_digital: { label: "Facebook Page", max: 63206 }, ig_digital: { label: "Instagram", max: 2200 } };
 const MAX = 500;
 const SLOTS = ["06:30", "08:30", "12:30"];
 const DAY = 864e5;
 const LS = { token: "dash.token", repo: "dash.repo" };
-const TABS = [["lulus", "Semak"], ["thread", "Draf thread"], ["jadual", "Berjadual"], ["posted", "Dah post"]];
+const TABS = [["lulus", "Semak"], ["thread", "Thread"], ["jadual", "Berjadual"], ["social", "FB & IG"], ["posted", "Dah post"]];
 
 let token = localStorage.getItem(LS.token) || "";
 let repo = localStorage.getItem(LS.repo) || "";
@@ -65,7 +68,7 @@ async function snapshot() {
   const treeSha = (await gh(`/repos/${repo}/git/commits/${head}`)).tree.sha;
   const tree = await gh(`/repos/${repo}/git/trees/${treeSha}?recursive=1`);
   if (tree.truncated) throw new Error("Repo terlalu besar untuk dibaca.");
-  const want = tree.tree.filter((f) => f.type === "blob" && (f.path === QUEUE || /^data\/threads\/(draf\/)?[^/]+\.json$/.test(f.path)));
+  const want = tree.tree.filter((f) => f.type === "blob" && (f.path === QUEUE || /^data\/(threads\/(draf\/)?|social\/)[^/]+\.json$/.test(f.path)));
   const files = new Map();
   await Promise.all(want.map(async (f) => files.set(f.path, await readBlob(f.sha))));
   if (!files.has(QUEUE)) throw new Error("Fail queue tak jumpa dalam repo ni.");
@@ -115,9 +118,10 @@ const wasPosted = (d, queue) => {
 const threadFields = (d) => ({ topic_tag: d.topic_tag || "", image: d.image || "", parts: d.parts?.length ? d.parts : [""] });
 
 function build(snap) {
-  const threads = [];
+  const threads = [], social = [];
   for (const [path, raw] of snap.files) {
     if (path === QUEUE) continue;
+    if (path.startsWith(SDIR)) { social.push(buildSocial(path, raw)); continue; }
     const name = path.slice(TDIR.length);
     let d;
     try { d = JSON.parse(raw); } catch { threads.push({ path, name, state: "broken" }); continue; }
@@ -126,12 +130,27 @@ function build(snap) {
     threads.push({ path, name, raw, state, schedule: d.schedule ?? null, error: d.error, missed: state === "scheduled" && at != null && Date.now() - at > DAY, base: threadFields(d) });
   }
   threads.sort((a, b) => a.name.localeCompare(b.name));
+  const rank = { broken: 0, problem: 0, draft: 1, approved: 2, done: 3 };
+  social.sort((a, b) => rank[a.state] - rank[b.state] || (a.state === "done" ? String(b.schedule).localeCompare(String(a.schedule)) : String(a.schedule).localeCompare(String(b.schedule))));
   return {
+    social: social.filter((p) => p.state !== "done").concat(social.filter((p) => p.state === "done").slice(0, 10)),
     lulus: snap.queue.filter((q) => ["draft", "approved", "failed"].includes(q.status)),
     thread: threads.filter((t) => t.state === "draf" || t.state === "broken"),
     jadual: threads.filter((t) => t.state === "scheduled" || t.state === "in_progress").sort((a, b) => String(a.schedule).localeCompare(String(b.schedule))),
     posted: snap.queue.filter((q) => q.status === "posted").sort((a, b) => String(b.posted_at).localeCompare(String(a.posted_at))).slice(0, 15),
   };
+}
+
+function buildSocial(path, raw) {
+  const name = path.slice(SDIR.length, -5);
+  let d;
+  try { d = JSON.parse(raw); } catch { return { path, name, state: "broken" }; }
+  const list = Object.values(d.targets || {});
+  const left = list.filter((t) => t.status !== "posted");
+  const at = parseSchedule(d.schedule);
+  const missed = !!d.approved_at && left.length > 0 && at != null && Date.now() - at > DAY;
+  const state = list.length && !left.length ? "done" : missed || left.some((t) => t.status) ? "problem" : d.approved_at ? "approved" : "draft";
+  return { path, name, raw, state, missed, schedule: d.schedule || "", targets: d.targets || {}, image: d.image || "" };
 }
 
 async function load() { DATA = build(await snapshot()); render(); }
@@ -142,7 +161,7 @@ function threadEdit(t) {
   const [date = "", time = "08:30"] = (t.schedule || "").split(" ");
   return edits.get(t.path) ?? { ...structuredClone(t.base), date, time };
 }
-const area = (text, i, label) => `<textarea data-i="${i}" aria-label="${label}">${esc(text)}</textarea><div class="count"></div>`;
+const area = (text, i, label, max = MAX) => `<textarea data-max="${max}" data-i="${i}" aria-label="${label}">${esc(text)}</textarea><div class="count"></div>`;
 const dirtyPill = (k) => `<span class="pill p-dirty" data-dirty ${edits.has(k) ? "" : "hidden"}>Belum simpan</span>`;
 
 function queueCard(q) {
@@ -169,6 +188,41 @@ function threadCard(t) {
     ${sch ? `<button class="b ghost full" data-a="unschedule">Batal jadual</button>` : ""}</section>`;
 }
 
+function socialEdit(p) {
+  if (edits.has(p.path)) return edits.get(p.path);
+  const [date = "", time = "08:30"] = p.schedule ? p.schedule.split(" ") : [];
+  const targets = {};
+  for (const k in TARGETS) targets[k] = { on: !!p.targets[k], text: p.targets[k]?.text || "" };
+  return { image: p.image, date, time, targets };
+}
+const isMedia = (u) => /^https:\/\/raw\.githubusercontent\.com\/[^\s"]+$/.test(u);
+
+function socialCard(p) {
+  if (p.state === "broken") return `<section class="card"><span class="pill p-failed">Fail rosak</span> ${esc(p.name)}</section>`;
+  const e = socialEdit(p), done = p.state === "done", anyPosted = Object.values(p.targets).some((t) => t.status === "posted");
+  const pill = done ? `<span class="pill">Dah post</span>` : p.missed ? `<span class="pill p-missed">Terlepas ${esc(p.schedule)}</span>`
+    : p.state === "problem" ? `<span class="pill p-failed">Perlu semak</span>` : p.state === "approved" ? `<span class="pill p-scheduled">${esc(p.schedule)}</span>` : `<span class="pill p-draft">Draf</span>`;
+  const blocks = Object.entries(TARGETS).map(([k, T]) => {
+    const t = p.targets[k];
+    if (t?.status === "posted") return `<div class="target"><b>${T.label}</b> <span class="pill p-approved">Dah naik</span> ${/^https:\/\/www\.(facebook|instagram)\.com\//.test(t.link) ? `<a href="${esc(t.link)}" target="_blank" rel="noopener noreferrer">Buka</a>` : ""}<div class="text">${esc(t.text)}</div></div>`;
+    if (done) return "";
+    if (t?.status === "unknown") return `<div class="target"><b>${T.label}</b> <span class="pill p-failed">Tak pasti dah naik</span><p>Sambungan terputus masa post. Buka ${T.label} dan semak sendiri.</p><div class="row"><button class="b" data-a="up" data-k="${k}">Dah naik</button><button class="b" data-a="notup" data-k="${k}">Belum naik</button></div></div>`;
+    return `<div class="target"><label class="check"><input type="checkbox" data-on="${k}" ${e.targets[k].on ? "checked" : ""}><b>${T.label}</b></label>
+      ${t?.error ? `<p class="bad">Gagal: ${esc(t.error)}</p>` : ""}
+      <div ${e.targets[k].on ? "" : "hidden"}>${area(e.targets[k].text, k, "Teks " + T.label, T.max)}${k === "ig_digital" ? `<button class="b" data-copy>Guna teks Facebook</button>` : ""}</div></div>`;
+  }).join("");
+  const head = `<div class="meta">${pill}${dirtyPill(p.path)}<span>${esc(p.name)}</span></div>`;
+  const img = isMedia(e.image) ? `<img class="preview" src="${esc(e.image)}" alt="Gambar post">` : "";
+  if (done) return `<section class="card">${head}${img}${blocks}</section>`;
+  return `<section class="card" data-key="${esc(p.path)}">${head}${img}
+    ${anyPosted ? "" : `<label class="b pick">${e.image ? "Tukar gambar" : "Pilih gambar"}<input type="file" accept="image/*" data-file></label>
+    <label>Atau link gambar JPG<input data-f="image" type="url" value="${esc(e.image)}" placeholder="https://"></label>`}
+    ${blocks}
+    <div class="row"><label>Tarikh<input type="date" data-f="date" value="${esc(e.date)}"></label><label>Masa<select data-f="time">${SLOTS.map((s) => `<option ${s === e.time ? "selected" : ""}>${s}</option>`).join("")}</select></label></div>
+    <div class="row"><button class="b" data-a="save">Simpan</button><button class="b blue" data-a="approve">${p.state === "draft" ? "Approve & jadual" : "Tukar jadual"}</button></div>
+    ${p.state !== "draft" ? `<button class="b ghost full" data-a="cancel">Batal approve</button>` : anyPosted ? "" : `<button class="b ghost full" data-a="delete">Padam draf</button>`}</section>`;
+}
+
 const postedCard = (q) => `<section class="card"><div class="meta"><span class="pill">${q.thread_part ? "Thread " + esc(q.thread_part) : "Post"}</span><span>${fmt(q.posted_at)}</span>${/^https:\/\/www\.threads\.(com|net)\//.test(q.permalink) ? `<a href="${esc(q.permalink)}" target="_blank" rel="noopener noreferrer">Buka di Threads</a>` : ""}</div><div class="text">${esc(q.text)}</div></section>`;
 
 function render() {
@@ -180,17 +234,18 @@ function render() {
     lulus: "Bila Approve, post akan dipost pada run seterusnya (08:30 atau 12:30), satu setiap run.",
     thread: "Draf tak akan dipost sampai kau jadualkan.",
     jadual: "Thread ni akan dipost sendiri. GitHub kadang-kadang lewat.",
-    posted: "15 post terakhir.",
+    posted: "15 post terakhir di Threads.",
+    social: "Post naik ke FB dan IG hanya lepas kau Approve. GitHub kadang-kadang lewat.",
   }[tab];
-  const card = { lulus: queueCard, thread: threadCard, jadual: threadCard, posted: postedCard }[tab];
-  $("#main").innerHTML = `<p class="hint">${hint}</p>` + (tab === "thread" ? `<button class="b full" id="new">Thread baru</button><p></p>` : "") + (DATA[tab].map(card).join("") || `<p class="empty">Tiada apa di sini.</p>`);
+  const card = { lulus: queueCard, thread: threadCard, jadual: threadCard, social: socialCard, posted: postedCard }[tab];
+  $("#main").innerHTML = `<p class="hint">${hint}</p>` + (tab === "thread" || tab === "social" ? `<button class="b full" id="new">${tab === "thread" ? "Thread" : "Post"} baru</button><p></p>` : "") + (DATA[tab].map(card).join("") || `<p class="empty">Tiada apa di sini.</p>`);
   document.querySelectorAll("textarea").forEach(fit);
 }
 
 function fit(el) {
   el.style.height = "auto"; el.style.height = el.scrollHeight + 2 + "px";
   const c = el.nextElementSibling, n = el.value.trim().length;
-  c.textContent = `${n}/${MAX}`; c.classList.toggle("over", n > MAX);
+  c.textContent = `${n}/${el.dataset.max}`; c.classList.toggle("over", n > +el.dataset.max);
 }
 
 function renderLogin() {
@@ -201,7 +256,7 @@ function renderLogin() {
     <section class="card"><h2>Macam mana nak dapat token</h2><ol>
     <li>Buka <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">page token GitHub</a>.</li>
     <li>Expiration: pilih 90 hari.</li>
-    <li>Repository access: <b>Only select repositories</b>, pilih repo automation kau sahaja.</li>
+    <li>Repository access: <b>Only select repositories</b>, pilih repo automation kau dan <b>threads-media</b> (untuk upload gambar).</li>
     <li>Permissions: <b>Contents: Read and write</b>, dan <b>Actions: Read-only</b>. Yang lain biarkan.</li>
     <li>Generate, copy dan tampal di atas.</li></ol>
     <p class="hint">Phone hilang? Padam token tu di GitHub dan akses terus mati.</p></section>`;
@@ -227,10 +282,10 @@ function logout() {
 }
 
 // ---------- tindakan ----------
-function cleanText(s, label) {
+function cleanText(s, label, max = MAX) {
   const t = String(s).trim();
   if (!t) throw new Error(`${label} kosong.`);
-  if (t.length > MAX) throw new Error(`${label} ada ${t.length} aksara (had ${MAX}).`);
+  if (t.length > max) throw new Error(`${label} ada ${t.length} aksara (had ${max}).`);
   return t;
 }
 
@@ -286,6 +341,78 @@ function saveThread(shown, action) {
   });
 }
 
+function saveSocial(shown, action, key) {
+  const e = socialEdit(shown);
+  let when;
+  const image = e.image.trim();
+  if (["save", "approve"].includes(action) && image && !/^https:\/\/\S+$/.test(image)) throw new Error("Link gambar mesti bermula dengan https://");
+  if (action === "approve") {
+    when = `${e.date} ${e.time}`;
+    const at = parseSchedule(when);
+    if (!at) throw new Error("Pilih tarikh dulu.");
+    if (!SLOTS.includes(e.time)) throw new Error("Pilih salah satu slot masa.");
+    if (at < Date.now()) throw new Error("Masa tu dah lepas. Pilih masa akan datang.");
+  }
+  return commit((snap) => {
+    if (snap.files.get(shown.path) !== shown.raw) throw new Error("Post ni dah berubah di tempat lain. Copy edit kau, kemudian Refresh.");
+    const d = JSON.parse(shown.raw);
+    d.targets ||= {};
+    const files = {};
+    if (action === "delete") { files[shown.path] = null; return { message: `padam social ${shown.name}`, files }; }
+    if (action === "up") d.targets[key] = { ...d.targets[key], status: "posted", error: undefined };
+    else if (action === "notup") { delete d.targets[key].status; delete d.targets[key].error; delete d.approved_at; }
+    else if (action === "cancel") { delete d.approved_at; delete d.schedule; for (const t of Object.values(d.targets)) if (t.status === "failed") { delete t.status; delete t.error; } }
+    else {
+      for (const k in TARGETS) {
+        const old = d.targets[k];
+        if (old?.status === "posted" || old?.status === "unknown") continue;
+        if (!e.targets[k].on) { delete d.targets[k]; continue; }
+        const text = e.targets[k].text.trim();
+        // Post yang dah approve mesti sentiasa lengkap, walaupun cuma tekan Simpan.
+        if (action === "approve" || d.approved_at) {
+          cleanText(text, `Teks ${TARGETS[k].label}`, TARGETS[k].max);
+          if (/\[ISI/i.test(text)) throw new Error("Masih ada [ISI: ...] yang belum diisi.");
+          if (k.startsWith("ig_") && !image) throw new Error("Instagram perlukan gambar.");
+          if (k.startsWith("ig_") && !/\.jpe?g(\?|$)/i.test(image)) throw new Error("Instagram terima gambar JPG sahaja. Guna butang Pilih gambar.");
+          if (k.startsWith("ig_") && (text.match(/#[\p{L}\p{N}_]+/gu) || []).length > 30) throw new Error("Instagram had 30 hashtag.");
+        }
+        d.targets[k] = action === "approve" ? { text } : { ...old, text };
+      }
+      if (image) d.image = image; else delete d.image;
+      if (action === "approve") {
+        if (!Object.values(d.targets).some((t) => !t.status)) throw new Error("Tick sekurang-kurangnya satu platform.");
+        d.schedule = when; d.approved_at = new Date().toISOString();
+      }
+    }
+    files[shown.path] = toJson(d);
+    return { message: `social ${action} ${shown.name}${when ? " " + when : ""}`, files };
+  });
+}
+
+// Tukar gambar kepada JPG (had Instagram: nisbah 4:5 hingga 1.91:1, lebar 1440, 8 MB), kemudian simpan dalam repo gambar public.
+async function uploadImage(file) {
+  let bmp;
+  try { bmp = await createImageBitmap(file); } catch { throw new Error("Gambar ni tak dapat dibuka. Cuba JPG atau PNG."); }
+  const r = bmp.width / bmp.height;
+  const boxW = r < 0.8 ? bmp.height * 0.8 : bmp.width, boxH = r > 1.91 ? bmp.width / 1.91 : bmp.height;
+  const scale = Math.min(1, 1440 / boxW);
+  const c = document.createElement("canvas");
+  c.width = Math.round(boxW * scale); c.height = Math.round(boxH * scale);
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+  const w = bmp.width * scale, h = bmp.height * scale;
+  g.drawImage(bmp, (c.width - w) / 2, (c.height - h) / 2, w, h);
+  const blob = await new Promise((ok) => c.toBlob(ok, "image/jpeg", 0.9));
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  const owner = repo.split("/")[0], rand = crypto.randomUUID().slice(0, 8);
+  const name = `social-${new Date().toISOString().slice(0, 10)}-${rand}.jpg`;
+  try { await gh(`/repos/${owner}/${MEDIA}/contents/${name}`, { method: "PUT", body: { message: "gambar " + name, content: btoa(bin) } }); }
+  catch (e) { if (e.status === 403 || e.status === 404) throw new Error(`Token belum ada akses ke repo ${MEDIA}. Tambah repo tu dalam tetapan token di GitHub.`); throw e; }
+  return `https://raw.githubusercontent.com/${owner}/${MEDIA}/main/${name}`;
+}
+
 function freePath(snap, stem) {
   let p = `${stem}.json`;
   for (let n = 2; snap.files.has(p); n++) p = `${stem}-${n}.json`;
@@ -293,10 +420,11 @@ function freePath(snap, stem) {
 }
 
 function newThread() {
-  const title = prompt("Nama pendek untuk thread baru:");
+  const title = prompt(`Nama pendek untuk ${tab === "social" ? "post" : "thread"} baru:`);
   if (title === null) return false;
   const slug = title.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
-  if (!slug) throw new Error("Bagi nama pendek untuk thread ni.");
+  if (!slug) throw new Error("Bagi nama pendek dulu.");
+  if (tab === "social") return commit((snap) => ({ message: `social baru ${slug}`, files: { [freePath(snap, SDIR + slug)]: toJson({ targets: Object.fromEntries(Object.keys(TARGETS).map((k) => [k, { text: "" }])) }) } }));
   return commit((snap) => ({ message: `thread baru ${slug}`, files: { [freePath(snap, `${TDIR}draf/${slug}`)]: toJson({ parts: [""] }) } }));
 }
 
@@ -313,6 +441,10 @@ async function run(fn, done) {
 const ASK = {
   approved: "Approve post ni? Ia akan naik ke Threads pada run seterusnya (08:30 atau 12:30).",
   rejected: "Tolak draf ni? Ia tak akan dipost.",
+  delete: "Padam draf ni?",
+  cancel: "Batal approve? Post ni jadi draf semula dan tak akan naik. Edit yang belum disimpan akan hilang.",
+  up: "Sahkan post ni dah naik?",
+  notup: "Sahkan post ni BELUM naik? Lepas ni kau boleh jadualkan semula. Kalau sebenarnya dah naik, ia akan jadi dua kali.",
   unschedule: "Batal jadual? Thread ni pindah balik ke draf. Edit yang belum disimpan akan hilang.",
 };
 
@@ -323,7 +455,17 @@ function track(card) {
   const texts = [...card.querySelectorAll("textarea")].map((t) => t.value);
   let val, orig;
   edits.delete(key);
-  if (tab === "lulus") { val = { text: texts[0] }; orig = queueEdit(item); }
+  if (tab === "social") {
+    orig = socialEdit(item);
+    val = { image: orig.image, date: "", time: "", targets: {} };
+    card.querySelectorAll("[data-f]").forEach((f) => (val[f.dataset.f] = f.value));
+    for (const k in TARGETS) {
+      const on = $(`[data-on="${k}"]`, card), ta = $(`textarea[data-i="${k}"]`, card);
+      val.targets[k] = on ? { on: on.checked, text: ta.value } : orig.targets[k];
+      if (on) ta.parentElement.hidden = !on.checked;
+    }
+    card.querySelectorAll("textarea").forEach(fit);
+  } else if (tab === "lulus") { val = { text: texts[0] }; orig = queueEdit(item); }
   else {
     orig = threadEdit(item);
     val = { parts: texts };
@@ -338,6 +480,18 @@ document.addEventListener("input", (e) => {
   if (e.target.matches("textarea")) fit(e.target);
   const card = e.target.closest("[data-key]");
   if (card) track(card);
+});
+
+document.addEventListener("change", (e) => {
+  if (!e.target.matches("[data-file]") || !e.target.files[0]) return;
+  const file = e.target.files[0], card = e.target.closest("[data-key]"), item = findItem(card.dataset.key);
+  e.target.value = "";
+  if (busy || !confirm("Gambar ni akan disimpan di tempat PUBLIC sebaik kau pilih, sebab Facebook dan Instagram perlukan link awam. Jangan guna gambar client atau peribadi tanpa izin. Teruskan?")) return;
+  run(async () => {
+    const image = await uploadImage(file);
+    edits.set(item.path, { ...structuredClone(socialEdit(item)), image });
+    render();
+  }, "Gambar siap. Tekan Simpan.");
 });
 
 document.addEventListener("click", (e) => {
@@ -357,7 +511,21 @@ document.addEventListener("click", (e) => {
     edits.set(key, ed);
     return render();
   }
+  if (b.hasAttribute("data-copy")) {
+    const ed = structuredClone(socialEdit(item));
+    if (ed.targets.ig_digital.text.trim() && !confirm("Ganti teks Instagram dengan teks Facebook?")) return;
+    ed.targets.ig_digital.text = ed.targets.fb_digital.on ? ed.targets.fb_digital.text : item.targets.fb_digital?.text || "";
+    edits.set(key, ed);
+    return render();
+  }
   const a = b.dataset.a;
+  if (a === "approve") {
+    const ed = socialEdit(item);
+    if (!ed.date) return toast("Pilih tarikh dulu.", true);
+    const on = Object.keys(TARGETS).filter((k) => ed.targets[k].on && !["posted", "unknown"].includes(item.targets[k]?.status)).map((k) => TARGETS[k].label);
+    if (!on.length) return toast("Tick sekurang-kurangnya satu platform.", true);
+    if (!confirm(`Approve post ni untuk ${on.join(" dan ")} pada ${ed.date} ${ed.time}? Ia akan naik sendiri.`)) return;
+  }
   if (a === "schedule") {
     const ed = threadEdit(item);
     if (!ed.date) return toast("Pilih tarikh dulu.", true);
@@ -365,7 +533,7 @@ document.addEventListener("click", (e) => {
   } else if (ASK[a] && !confirm(ASK[a])) return;
   const sent = JSON.stringify(edits.get(key));
   run(async () => {
-    await (tab === "lulus" ? saveQueue(item, a === "save" ? null : a) : saveThread(item, a));
+    await (tab === "social" ? saveSocial(item, a, b.dataset.k) : tab === "lulus" ? saveQueue(item, a === "save" ? null : a) : saveThread(item, a));
     if (JSON.stringify(edits.get(key)) === sent) edits.delete(key); // kekalkan kalau kau sambung menaip masa menyimpan
     try { await load(); } catch { throw new Error("Dah disimpan, tapi paparan tak dapat dikemas kini. Tekan Refresh."); }
   }, "Dah simpan ke GitHub.");
